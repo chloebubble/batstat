@@ -7,7 +7,7 @@ A macOS CLI tool for detailed battery health and power status.
 - macOS
 - Python 3.11+
 - [uv](https://github.com/astral-sh/uv)
-- Optional (for iOS USB mode): `libimobiledevice` tools (`ideviceinfo`, `idevice_id`)
+- Optional (for iOS USB mode): `libimobiledevice` tools (`ideviceinfo`, `idevice_id`, `idevicediagnostics`)
   - Install with Homebrew: `brew install libimobiledevice`
 
 ## Installation
@@ -49,6 +49,9 @@ uv run batstat
 Data is collected from `pmset`, `system_profiler`, and `ioreg`.
 
 With `--ios`, it reads available battery stats from a USB-connected iPhone/iPad.
+When `idevicediagnostics` is available, it enriches the basic iOS battery
+payload with AppleSmartBattery diagnostics such as cycle count, mAh capacity,
+voltage, amperage, temperature, adapter watts, and charging power.
 
 ## Output
 
@@ -72,7 +75,7 @@ Read battery statistics from a USB-connected iPhone/iPad:
 uv run batstat --ios
 ```
 
-Show the raw iOS battery payload:
+Show the raw iOS battery payload and any diagnostics enrichment payload:
 
 ```bash
 uv run batstat --ios --raw
@@ -101,7 +104,9 @@ The tool displays:
 - **Raw Data**: Original data source output for reference (use `--raw`)
 
 When using `--ios`, it will show the iOS device battery percentage, charging state,
-and any additional fields the device exposes (capacity, cycles, voltage, etc.).
+and any additional fields the device exposes. With `idevicediagnostics`, this can
+include time remaining, health percentage, cycle count, mAh capacity, voltage,
+amperage, temperature, serial number, adapter wattage, and live charging power.
 
 ## Sample Output
 
@@ -161,6 +166,7 @@ This script uses:
 - **`system_profiler SPPowerDataType -json`**: Battery health info and charger specifications
 - **`ioreg -rd1 -c AppleSmartBattery`**: Real-time metrics (charge/full/design capacity, voltage, amperage, temperature, live watts)
 - **`ideviceinfo -q com.apple.mobile.battery`**: iOS battery stats over USB (optional)
+- **`idevicediagnostics ioregentry AppleSmartBattery`**: Richer iOS USB battery diagnostics, when exposed by the device (optional)
 - **`idevice_id -l`**: List connected iOS devices (optional)
 - **Rich Library** (optional): For beautiful terminal output with tables and panels
 - **Graceful degradation**: Full functionality without Rich using basic ANSI colors

@@ -13,6 +13,7 @@ Tested layout on macOS; key names are based on SPPowerDataType JSON schema.
 import argparse
 import json
 import platform
+import plistlib
 import re
 import shutil
 import subprocess
@@ -516,6 +517,39 @@ def get_ios_battery_info(
     return parse_ideviceinfo_kv(out), out, None
 
 
+def parse_ios_diagnostics_plist(out: str) -> Optional[Dict[str, Any]]:
+    """Parse an idevicediagnostics XML plist and return its IORegistry dict."""
+    try:
+        plist = plistlib.loads(out.encode())
+    except (plistlib.InvalidFileException, ValueError):
+        return None
+    if not isinstance(plist, dict):
+        return None
+    registry = plist.get("IORegistry")
+    return registry if isinstance(registry, dict) else None
+
+
+def get_ios_diagnostics_entry(
+    udid: Optional[str],
+    entry: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str], Optional[str]]:
+    idevicediagnostics = shutil.which("idevicediagnostics")
+    if not idevicediagnostics:
+        return None, None, "idevicediagnostics not found. Install libimobiledevice."
+    cmd = [idevicediagnostics, "ioregentry", entry]
+    if udid:
+        cmd[1:1] = ["-u", udid]
+    out, err, code = run_cmd_capture(cmd)
+    if out is None:
+        return None, None, err or "Failed to run idevicediagnostics."
+    if code != 0 or not out:
+        return None, out, err or f"No {entry} diagnostics returned from iOS device."
+    registry = parse_ios_diagnostics_plist(out)
+    if registry is None:
+        return None, out, f"Unable to parse {entry} diagnostics plist."
+    return registry, out, None
+
+
 def _first_present(data: Dict[str, Any], keys: List[str]) -> Optional[Any]:
     for key in keys:
         if key in data and data[key] is not None:
@@ -550,6 +584,259 @@ def _minutes_to_hhmm(minutes: int) -> Optional[str]:
         return None
     hours, mins = divmod(minutes, 60)
     return f"{hours}:{mins:02d}"
+
+
+def _nested_dict(data: Dict[str, Any], key: str) -> Dict[str, Any]:
+    value = data.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _first_nested_present(data: Dict[str, Any], paths: List[List[str]]) -> Optional[Any]:
+    for path in paths:
+        current: Any = data
+        for key in path:
+            if not isinstance(current, dict) or key not in current:
+                current = None
+                break
+            current = current[key]
+        if current is not None:
+            return current
+    return None
+
+
+def _first_nested_int(data: Dict[str, Any], paths: List[List[str]]) -> Optional[int]:
+    return to_int(_first_nested_present(data, paths))
+
+
+def _set_if_not_none(target: Dict[str, Any], key: str, value: Any) -> None:
+    if value is not None:
+        target[key] = value
+
+
+def _ios_temperature_c(raw: Any) -> Optional[float]:
+    value = to_int(raw)
+    if value is None:
+        return None
+    if value > 1000:
+        # AppleSmartBattery exposes battery temperature in 0.1 Kelvin.
+        return round((value / 10) - 273.15, 1)
+    return round(value / 10, 1)
+
+
+def _ios_adapter_watts(data: Dict[str, Any]) -> Optional[int]:
+    adapter = _nested_dict(data, "AdapterDetails")
+    watts = to_int(adapter.get("Watts"))
+    if watts and watts > 0:
+        return watts
+
+    raw_adapters = data.get("AppleRawAdapterDetails")
+    if isinstance(raw_adapters, list):
+        for raw_adapter in raw_adapters:
+            if not isinstance(raw_adapter, dict):
+                continue
+            watts = to_int(raw_adapter.get("Watts"))
+            if watts and watts > 0:
+                return watts
+
+    port_infos = data.get("PortControllerInfo")
+    if isinstance(port_infos, list):
+        for port_info in port_infos:
+            if not isinstance(port_info, dict):
+                continue
+            max_power_mw = to_int(port_info.get("PortControllerMaxPower"))
+            if max_power_mw and max_power_mw > 0:
+                return round(max_power_mw / 1000)
+    return None
+
+
+def _ios_adapter_name(data: Dict[str, Any]) -> Optional[str]:
+    adapter = _nested_dict(data, "AdapterDetails")
+    description = adapter.get("Description")
+    if description:
+        return str(description)
+
+    raw_adapters = data.get("AppleRawAdapterDetails")
+    if isinstance(raw_adapters, list):
+        for raw_adapter in raw_adapters:
+            if not isinstance(raw_adapter, dict):
+                continue
+            description = raw_adapter.get("Description")
+            watts = to_int(raw_adapter.get("Watts"))
+            if description and watts and watts > 0:
+                return str(description)
+    return None
+
+
+def apply_ios_smart_battery_diagnostics(
+    pmset_info: Dict[str, Optional[str]],
+    detail: Dict[str, Any],
+    data: Dict[str, Any],
+) -> None:
+    """Fill iOS metrics from idevicediagnostics AppleSmartBattery data."""
+    battery_data = _nested_dict(data, "BatteryData")
+
+    percent = _first_nested_int(
+        data,
+        [
+            ["CurrentCapacity"],
+            ["BatteryData", "StateOfCharge"],
+        ],
+    )
+    if percent is not None:
+        pmset_info["percent"] = str(percent)
+
+    is_charging = _to_bool(data.get("IsCharging"))
+    if is_charging is not None:
+        detail["is_charging"] = is_charging
+        detail["charger_is_charging"] = is_charging
+        pmset_info["status"] = "charging" if is_charging else "discharging"
+
+    fully_charged = _to_bool(data.get("FullyCharged"))
+    if fully_charged is not None:
+        detail["fully_charged"] = fully_charged
+        if fully_charged:
+            pmset_info["status"] = "fully charged"
+
+    external_connected = _to_bool(
+        data.get("ExternalConnected", data.get("AppleRawExternalConnected"))
+    )
+    if external_connected is not None:
+        detail["charger_connected"] = external_connected
+
+    time_remaining = to_int(data.get("TimeRemaining"))
+    if time_remaining is not None:
+        hhmm = _minutes_to_hhmm(time_remaining)
+        if hhmm:
+            suffix = "until full" if detail.get("is_charging") else "remaining"
+            pmset_info["time_remaining"] = f"{hhmm} {suffix}"
+
+    _set_if_not_none(
+        detail,
+        "current_capacity",
+        _first_nested_int(
+            data,
+            [
+                ["AppleRawCurrentCapacity"],
+                ["TrueRemainingCapacity"],
+                ["LPEMData", "CurrentCapacity"],
+            ],
+        ),
+    )
+    _set_if_not_none(
+        detail,
+        "max_capacity",
+        _first_nested_int(
+            data,
+            [
+                ["AppleRawMaxCapacity"],
+                ["NominalChargeCapacity"],
+                ["LPEMData", "MaxCapacity"],
+                ["BatteryData", "FccComp1"],
+            ],
+        ),
+    )
+    _set_if_not_none(
+        detail,
+        "design_capacity",
+        _first_nested_int(
+            data,
+            [
+                ["DesignCapacity"],
+                ["BatteryData", "DesignCapacity"],
+            ],
+        ),
+    )
+    _set_if_not_none(
+        detail,
+        "cycle_count",
+        _first_nested_int(
+            data,
+            [
+                ["CycleCount"],
+                ["BatteryData", "CycleCount"],
+            ],
+        ),
+    )
+    _set_if_not_none(
+        detail,
+        "battery_serial",
+        _first_nested_present(
+            data,
+            [
+                ["Serial"],
+                ["BatteryData", "Serial"],
+            ],
+        ),
+    )
+    _set_if_not_none(
+        detail,
+        "voltage_mV",
+        _first_nested_int(
+            data,
+            [
+                ["Voltage"],
+                ["AppleRawBatteryVoltage"],
+                ["BatteryData", "Voltage"],
+            ],
+        ),
+    )
+    _set_if_not_none(
+        detail,
+        "amperage_mA",
+        _first_nested_int(
+            data,
+            [
+                ["InstantAmperage"],
+                ["Amperage"],
+                ["BatteryData", "ISS"],
+            ],
+        ),
+    )
+
+    temp_c = _ios_temperature_c(data.get("Temperature"))
+    if temp_c is not None:
+        detail["temperature_c"] = temp_c
+        detail["temperature_raw"] = None
+
+    health_pct = to_int(data.get("MaxCapacity"))
+    if health_pct is None:
+        health_pct = to_int(battery_data.get("MaxCapacity"))
+    if health_pct is not None and 0 < health_pct <= 100:
+        detail["health_pct"] = health_pct
+    elif detail.get("max_capacity") and detail.get("design_capacity"):
+        max_cap = detail["max_capacity"]
+        design = detail["design_capacity"]
+        if isinstance(max_cap, int) and isinstance(design, int) and design > 0:
+            detail["health_pct"] = round(max_cap / design * 100, 1)
+
+    _set_if_not_none(detail, "charger_watts", _ios_adapter_watts(data))
+    _set_if_not_none(detail, "charger_name", _ios_adapter_name(data))
+
+    voltage = detail.get("voltage_mV")
+    amperage = detail.get("amperage_mA")
+    if isinstance(voltage, int) and isinstance(amperage, int) and amperage > 0:
+        detail["charging_watts"] = round(voltage * amperage / 1_000_000, 1)
+
+
+def enrich_ios_with_diagnostics(
+    pmset_info: Dict[str, Optional[str]],
+    detail: Dict[str, Any],
+    udid: Optional[str],
+) -> None:
+    data, raw, err = get_ios_diagnostics_entry(udid, "AppleSmartBattery")
+    if err or data is None:
+        return
+    apply_ios_smart_battery_diagnostics(pmset_info, detail, data)
+    if raw:
+        existing_raw = pmset_info.get("raw")
+        if existing_raw:
+            pmset_info["raw"] = (
+                f"{existing_raw}\n\n"
+                "# idevicediagnostics ioregentry AppleSmartBattery\n"
+                f"{raw}"
+            )
+        else:
+            pmset_info["raw"] = raw
 
 
 def build_ios_views(
@@ -1022,6 +1309,7 @@ def main() -> None:
 
         device_name = get_ios_device_name(udid)
         pmset_info, detail = build_ios_views(data, device_name, udid, raw)
+        enrich_ios_with_diagnostics(pmset_info, detail, udid)
 
         render_output(pmset_info, detail, args.raw)
         return
@@ -1050,6 +1338,7 @@ def main() -> None:
             continue
         device_name = get_ios_device_name(udid)
         pmset_info, detail = build_ios_views(data, device_name, udid, raw)
+        enrich_ios_with_diagnostics(pmset_info, detail, udid)
         print()
         render_output(pmset_info, detail, args.raw)
 
