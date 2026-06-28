@@ -1,13 +1,14 @@
 # batstat
 
-A macOS CLI tool for detailed battery health and power status.
+`batstat` is a Rust CLI for detailed battery health and power status on macOS,
+with first-class support for USB-connected iPhone and iPad battery diagnostics.
 
 ## Requirements
 
 - macOS
-- Python 3.11+
-- [uv](https://github.com/astral-sh/uv)
-- Optional (for iOS USB mode): `libimobiledevice` tools (`ideviceinfo`, `idevice_id`, `idevicediagnostics`)
+- Rust toolchain with Cargo
+- Optional for iOS USB support: `libimobiledevice` tools
+  (`ideviceinfo`, `idevice_id`, `idevicediagnostics`)
   - Install with Homebrew: `brew install libimobiledevice`
 
 ## Installation
@@ -15,160 +16,137 @@ A macOS CLI tool for detailed battery health and power status.
 ```bash
 git clone <repository-url>
 cd batstat
-uv sync
+cargo install --path .
+```
+
+For development, run directly from the checkout:
+
+```bash
+cargo run --
 ```
 
 ## Usage
 
 ```bash
-# From the repo (no install):
-uv run batstat
+# Show Mac battery, then auto-detected USB iOS devices.
+batstat
 
-# After editable install:
-uvx batstat
+# From the repo without installing.
+cargo run --
+
+# Emit normalized structured JSON.
+batstat --json
+
+# Show raw source output for diagnostics.
+batstat --raw
+
+# Disable automatic iOS device detection.
+batstat --no-ios
 ```
 
-### Running with Rich library
+### iOS Over USB
 
-For the best visual experience with beautiful tables and colors, run with Rich explicitly:
+By default, `batstat` shows the Mac battery first and then any USB-connected iOS
+devices it can detect.
 
 ```bash
-# Temporarily add Rich dependency just for this run:
-uv run --with rich batstat
+# iOS-only mode.
+batstat --ios
 
-# Or ensure Rich is available in your environment:
-uv sync --with rich
-uv run batstat
+# iOS-only mode with raw libimobiledevice payloads.
+batstat --ios --raw
+
+# Select a specific device when more than one is connected.
+batstat --ios --ios-udid <udid>
 ```
 
-## What it shows
+If multiple devices are connected and no UDID is supplied in `--ios` mode,
+`batstat` prints the detected UDIDs and exits with code `2`.
 
-- **Battery**: charge %, health, cycle count, capacity (current/full/design mAh), voltage, amperage, temperature
-- **Adapter**: connection status, wattage, live charging power, manufacturer info
+## JSON Output
 
-Data is collected from `pmset`, `system_profiler`, and `ioreg`.
+`-j/--json` emits normalized data only. It intentionally omits raw command
+payloads even when `--raw` is also present.
 
-With `--ios`, it reads available battery stats from a USB-connected iPhone/iPad.
-When `idevicediagnostics` is available, it enriches the basic iOS battery
-payload with AppleSmartBattery diagnostics such as cycle count, mAh capacity,
-voltage, amperage, temperature, adapter watts, and charging power.
-
-## Output
-
-Show all available options:
-```bash
-uv run batstat --help
+```json
+{
+  "devices": [
+    {
+      "kind": "mac",
+      "source": "AC Power",
+      "status": "charging",
+      "time_remaining": "1:04 remaining",
+      "battery": {
+        "percent": 85,
+        "current_capacity_mah": 4042,
+        "full_charge_capacity_mah": 4560
+      },
+      "adapter": {
+        "connected": true,
+        "watts": 70
+      }
+    }
+  ],
+  "warnings": []
+}
 ```
 
-By default, `batstat` will also show any USB-connected iOS devices it can detect.
+## What It Shows
 
-Show raw output for debugging:
-```bash
-uv run batstat --raw
-```
+- Battery status: charge percentage, charging state, and time remaining
+- Battery health: health text, health percentage, cycle count, capacities
+- Power details: voltage, amperage, live charging power, and temperature
+- Adapter details: connection status, rated wattage, manufacturer, serial
+- Identity fields: iOS device name and UDID, plus battery serials when exposed
+- Raw diagnostics: original source output with `--raw`
 
-### iOS over USB
+## Data Sources
 
-Read battery statistics from a USB-connected iPhone/iPad:
+- `pmset -g batt`: live Mac source, charge, status, and time estimate
+- `system_profiler SPPowerDataType -json`: Mac health and charger summary
+- `ioreg -rd1 -c AppleSmartBattery`: Mac live battery and adapter metrics
+- `idevice_id -l`: connected iOS device discovery
+- `ideviceinfo -q com.apple.mobile.battery`: basic iOS battery fields
+- `idevicediagnostics ioregentry AppleSmartBattery`: richer iOS diagnostics
 
-```bash
-uv run batstat --ios
-```
-
-Show the raw iOS battery payload and any diagnostics enrichment payload:
-
-```bash
-uv run batstat --ios --raw
-```
-
-Disable auto-detection of USB-connected iOS devices:
-
-```bash
-uv run batstat --no-ios
-```
-
-If you have multiple devices connected, pass a UDID:
-
-```bash
-uv run batstat --ios --ios-udid <udid>
-```
-
-## Output Information
-
-The tool displays:
-
-- **Battery Status**: Current charge percentage, charging state, and time remaining
-- **Battery Health**: Health text plus percent of design capacity, cycle count, current/full/design capacity (mAh)
-- **Power Details**: Voltage, amperage, live charging power in watts, and battery temperature (°C)
-- **Adapter Information**: Charger connection status, rated wattage, manufacturer, and serial number
-- **Raw Data**: Original data source output for reference (use `--raw`)
-
-When using `--ios`, it will show the iOS device battery percentage, charging state,
-and any additional fields the device exposes. With `idevicediagnostics`, this can
-include time remaining, health percentage, cycle count, mAh capacity, voltage,
-amperage, temperature, serial number, adapter wattage, and live charging power.
-
-## Sample Output
-
-### With Rich Library (recommended)
-
-The tool displays beautiful formatted tables with color-coded battery levels and health status:
-
-- 🔋 Battery percentage with color coding (green ≥80%, yellow ≥40%, red <40%)
-- 📊 Detailed battery and adapter information in separate tables
-- 🧮 Health % based on full vs design capacity, plus live charging watts and temperature
-- 📋 Raw `pmset` output panel for debugging (use `--raw`)
-
-### Without Rich Library
-
-Clean text output with ANSI color coding and clear formatting.
+Collectors are isolated from parsers so tests can use local fixture strings
+without calling real macOS or libimobiledevice binaries.
 
 ## Development
 
-The project uses uv for dependency management. To modify or extend:
-
 ```bash
-# Install base dependencies
-uv sync
+# Build and test.
+cargo test
 
-# Run with Rich (recommended for development):
-uv run --with rich batstat
+# Run the CLI.
+cargo run --
 
-# Run without Rich (minimal dependencies):
-uv run batstat
-
-# Test fallback mode without uv:
-python3 batstat.py
-
-# Install in development mode with Rich:
-uv install -e . --with rich
-
-# Run tests (if any):
-uv run pytest
+# Useful smoke checks.
+cargo run -- --help
+cargo run -- --no-ios --raw
+cargo run -- --json
+cargo run -- --ios
 ```
 
 ## Project Structure
 
-```
+```text
 batstat/
-├── batstat.py              # Main CLI + battery logic (entrypoint: batstat:main)
-├── batstat                 # Fish helper to run `uv run --with rich batstat`
-├── pyproject.toml          # Project configuration (uv / setuptools metadata)
-├── README.md               # This file
-└── uv.lock                 # Locked dependency versions (tracked)
+├── Cargo.toml
+├── Cargo.lock
+├── src/
+│   ├── lib.rs
+│   └── main.rs
+├── tests/
+│   └── cli.rs
+├── reference/python/
+│   ├── README.md
+│   ├── batstat.py
+│   ├── batstat.fish
+│   ├── pyproject.toml
+│   └── uv.lock
+└── README.md
 ```
 
-## Technical Details
-
-This script uses:
-
-- **`pmset -g batt`**: Live battery status, percentage, charging state, and time estimates
-- **`system_profiler SPPowerDataType -json`**: Battery health info and charger specifications
-- **`ioreg -rd1 -c AppleSmartBattery`**: Real-time metrics (charge/full/design capacity, voltage, amperage, temperature, live watts)
-- **`ideviceinfo -q com.apple.mobile.battery`**: iOS battery stats over USB (optional)
-- **`idevicediagnostics ioregentry AppleSmartBattery`**: Richer iOS USB battery diagnostics, when exposed by the device (optional)
-- **`idevice_id -l`**: List connected iOS devices (optional)
-- **Rich Library** (optional): For beautiful terminal output with tables and panels
-- **Graceful degradation**: Full functionality without Rich using basic ANSI colors
-
-The script automatically detects Rich availability and provides the best possible output format for your environment.
+The previous Python implementation is archived in `reference/python/` for
+historical comparison only. Rust is the active runtime path.

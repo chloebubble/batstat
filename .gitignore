@@ -12,3 +12,9 @@ wheels/
 # Virtual environments
 .venv
 .data/
+
+# Rust
+target/
+
+# Planning and spec docs
+batstat-project-evaluation.md
